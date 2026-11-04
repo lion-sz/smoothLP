@@ -28,6 +28,74 @@ FIXED_LAMBDAS = [10.0]
 GRID_SIZE = 11
 
 
+@pytest.mark.parametrize("partial_out", [True, False])
+@pytest.mark.parametrize("n_lags", [0, 2])
+@pytest.mark.parametrize("lam", [10.0, "gcv", "cv"])
+def test_impact_penalty_matches_dense_reference(partial_out, n_lags, lam):
+    y, shocks, controls, _ = simulated_data(T=80, n_shocks=2, n_controls=2)
+    model = SmoothLocalProjection(y, shocks, controls, H=4, n_lags_outcome=n_lags)
+    weight = 2.0
+    actual = model.fit(
+        lam, zero_penalty=weight, partial_out=partial_out, lam_grid_size=GRID_SIZE
+    )
+    # All outcome lags are controls. Only the original shocks are anchored.
+    offset = 0
+    lagged = (
+        np.column_stack(
+            [y[n_lags - lag : len(y) - lag] for lag in range(1, n_lags + 1)]
+        )
+        if n_lags
+        else np.empty((len(y), 0))
+    )
+    reference_shocks = shocks[n_lags:]
+    reference_controls = np.column_stack((lagged, controls[n_lags:]))
+    if not partial_out:
+        reference_shocks = np.column_stack((reference_shocks, reference_controls))
+        reference_controls = np.empty((len(reference_shocks), 0))
+    design = stacked_reference(
+        y[n_lags:], reference_shocks, reference_controls, model.B, model.n_diff
+    )
+    selector = np.zeros(reference_shocks.shape[1])
+    selector[offset : offset + 2] = 1
+    design.P += weight * np.kron(np.diag(selector), np.outer(model.B[0], model.B[0]))
+    reference = fit_reference(design, float(actual.lam))
+    k = model.B.shape[1]
+    block = slice(offset * k, (offset + 2) * k)
+    expected = SimpleNamespace(
+        coef=reference.coef[:, offset : offset + 2],
+        irf=reference.irf[:, offset : offset + 2],
+        se=reference.se[:, offset : offset + 2],
+        vcov_nw=reference.vcov_nw[block, block],
+    )
+    assert_estimate_matches(actual, expected)
+    if lam == "gcv":
+        grid = 10 ** np.linspace(-3, 3, GRID_SIZE)
+        scores = []
+        for value in grid:
+            fit = fit_reference(design, value)
+            coef = fit.coef.T.ravel()
+            rss = np.sum((design.Y - design.X @ coef) ** 2)
+            df = (
+                np.trace(
+                    np.linalg.solve(
+                        design.gram + value * design.n * design.P, design.gram
+                    )
+                )
+                + design.n_controls
+            )
+            scores.append(rss / (1 - df / design.n) ** 2)
+        assert_allclose(actual.tune_trace[:, 1], scores, rtol=1e-6)
+        assert_allclose(actual.lam, grid[np.argmin(scores)])
+
+
+def test_strong_impact_penalty_anchors_response():
+    y, shocks, controls, _ = simulated_data(n_shocks=1, n_controls=0)
+    model = SmoothLocalProjection(y, shocks, controls, H=4, n_lags_outcome=0)
+    ordinary = model.fit(10.0)
+    anchored = model.fit(10.0, zero_penalty=1000.0)
+    assert abs(anchored.irf[0, 0]) < 0.001 * abs(ordinary.irf[0, 0])
+
+
 def _select_shocks(result, n_shocks):
     """Select original shocks, including all their cross-covariance blocks."""
     n_coef = result.coef.shape[0] * n_shocks
@@ -81,7 +149,7 @@ def test_fixed_lambda_matches_reference(
     result = model.fit(lam, partial_out=partial_out)
     assert_estimate_matches(result, reference)
     assert_allclose(result.lam, lam, rtol=0, atol=0)
-    assert result.tune_trace.item() is None
+    assert result.tune_trace is None
 
 
 def _full_design_gcv_reference(y, shocks, controls, B, n_diff, mask):
@@ -238,7 +306,7 @@ def test_joint_matches_promoted_shocks(
         assert np.isfinite(promoted.tune_trace).all()
         assert_allclose(joint.tune_trace, promoted.tune_trace, rtol=1e-6, atol=1e-6)
     else:
-        assert joint.tune_trace.item() is promoted.tune_trace.item() is None
+        assert joint.tune_trace is promoted.tune_trace is None
 
 
 def _full_design_cv_reference(y, shocks, controls, B, n_diff, mask):
@@ -361,8 +429,7 @@ def test_prepared_outcome_lags(n_lags, partial_out, lam, masked):
     )
     actual = model.fit(lam, partial_out=partial_out, lam_grid_size=GRID_SIZE)
 
-    # Build the same design explicitly, without prepare_data. The first lag
-    # has a penalized spline path; remaining lags follow the control policy.
+    # Build the same design explicitly, with all outcome lags as controls.
     lags = (
         np.column_stack(
             [y[n_lags - lag : len(y) - lag] for lag in range(1, n_lags + 1)]
@@ -370,8 +437,8 @@ def test_prepared_outcome_lags(n_lags, partial_out, lam, masked):
         if n_lags
         else np.empty((len(y), 0))
     )
-    reference_shocks = np.column_stack((lags[:, :1], shocks[n_lags:]))
-    controls = lags[:, 1:]
+    reference_shocks = shocks[n_lags:]
+    controls = lags
     if not partial_out:
         reference_shocks = np.column_stack((reference_shocks, controls))
         controls = np.empty((len(reference_shocks), 0))
@@ -384,7 +451,7 @@ def test_prepared_outcome_lags(n_lags, partial_out, lam, masked):
         mask=None if mask is None else mask[n_lags:],
     )
     expected = reference_model.fit(lam, partial_out=True, lam_grid_size=GRID_SIZE)
-    offset = int(n_lags > 0)
+    offset = 0
     n_splines = model.B.shape[1]
     block = slice(offset * n_splines, (offset + 2) * n_splines)
     selected = SimpleNamespace(
@@ -397,3 +464,34 @@ def test_prepared_outcome_lags(n_lags, partial_out, lam, masked):
     assert_allclose(actual.lam, expected.lam)
     if isinstance(lam, str):
         assert_allclose(actual.tune_trace, expected.tune_trace, rtol=1e-6, atol=1e-6)
+
+
+def test_recovers_exogenous_irfs_with_minimal_noise():
+    rng = np.random.default_rng(321)
+    H = 5
+    T = 2400
+    shocks = np.zeros((T, 1))
+    controls = np.zeros((T, 2))
+    # Isolated impulses avoid future innovations obscuring the known paths.
+    for t in range(10, T - H, 20):
+        shocks[t] = rng.normal()
+        controls[t] = rng.normal(size=2)
+    # Correlation makes the partialling-out correction consequential.
+    shocks[:, 0] += controls @ np.array([0.6, -0.4])
+    shock_irf = np.full(H + 1, 0.2)
+    exog_irf = np.column_stack(
+        (
+            np.exp(-np.arange(H + 1) / 2),
+            -0.5 + 0.08 * np.arange(H + 1),
+        )
+    )
+    y = np.convolve(shocks[:, 0], shock_irf)[:T]
+    for j in range(2):
+        y += np.convolve(controls[:, j], exog_irf[:, j])[:T]
+    y += rng.normal(scale=1e-5, size=T)
+
+    result = SmoothLocalProjection(y, shocks, controls, H=H, n_lags_outcome=0).fit(
+        lam=10.0
+    )
+    assert_allclose(result.irf, shock_irf[:, None], atol=1e-4, rtol=0)
+    assert_allclose(result.irf_exog, exog_irf, atol=1e-4, rtol=0)

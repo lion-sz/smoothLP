@@ -1,6 +1,5 @@
 from dataclasses import dataclass
 from functools import cached_property, partial
-from datetime import datetime
 from numbers import Real
 from typing import Literal
 
@@ -120,7 +119,6 @@ class SmoothLocalProjection(AbstractLocalProjection):
             "zero_penalty": zero_penalty,
         }
 
-        s = datetime.now()
         # Demeaning uses omission masks; stacked estimation uses inclusion weights.
         inclusion_mask = (
             None if self.mask is None else jnp.logical_not(self.mask).astype(float)
@@ -136,10 +134,9 @@ class SmoothLocalProjection(AbstractLocalProjection):
                 **params,
             )
         )
-        shock, Y, mask, u, theta_hat, vcov_nw, lam, tune_trace = (
-            np.array(r) for r in res
+        shock, Y, mask, u, theta_hat, irf_exog, vcov_nw, lam, tune_trace = (
+            None if r is None else np.array(r) for r in res
         )
-        print(f"Runtime of {(datetime.now() - s).total_seconds()}s")
 
         return SmoothLocalProjectionResult(
             self,
@@ -148,6 +145,7 @@ class SmoothLocalProjection(AbstractLocalProjection):
             theta_hat,
             vcov_nw,
             tune_trace,
+            irf_exog=irf_exog,
             _Xs=shock,
             _Ys=Y,
             _mask=mask,
@@ -227,18 +225,17 @@ class SmoothLocalProjection(AbstractLocalProjection):
         k = B.shape[1]
         n_shocks = shock.shape[1]
         _, Ys, shock, exog, mask_s = prepare_data(
-            "jax", endog, shock, exog, mask, H, n_lags_outcome, "both"
+            endog, shock, exog, mask, H, n_lags_outcome, "both"
         )
         # prepare_data promotes the first outcome lag to a fitted shock path.
-        shock_offset = int(n_lags_outcome > 0)
         if exog is None:
             exog = jnp.empty((Ys.shape[0], 0), dtype=shock.dtype)
         N = jnp.sum(mask_s)
 
         if partial_out_exog:
             # Partial out the exogenous variables
-            Ys_r, shock_r, _ = partial_out(
-                "jax", Ys, shock, exog, mask_s, leverage=False
+            Ys_r, shock_r, _, Ys_params, shock_params = partial_out(
+                Ys, shock, exog, mask_s, leverage=False
             )
         else:
             Ys_r = Ys
@@ -265,18 +262,13 @@ class SmoothLocalProjection(AbstractLocalProjection):
         # Apply the zero penalty.
         # I penalize beta_j(0)^2, for all j corresponding to shocks.
         # Since beta_j(0) = B(0) @ b_j, beta_j(0)^2 = b_j.T @ B(0)^T @ B(0) @ b_j.
-        # I need to add this inner penalty matrix to the first 3 basis functions.
-        impact_selector = (
-            jnp.zeros(n).at[shock_offset : shock_offset + n_shocks].set(1.0)
-        )
-        b0 = B[0]
         # B(0) has support on the first three cubic basis functions, so
         # the impact penalty fits within the existing three lower bands.
+        b0 = B[0]
+        shock_penalty = jnp.diag((jnp.arange(n) < n_shocks).astype(B.dtype))
         for i in range(min(3, k)):
             d = b0[i:] * b0[: k - i]  # The elements of B(0)^T B(0)
-            Ps = Ps.at[: k - i, i].add(
-                zero_penalty * d[:, nax, nax] * jnp.diag(impact_selector)
-            )
+            Ps = Ps.at[: k - i, i].add(zero_penalty * d[:, nax, nax] * shock_penalty)
 
         XTX_stacked = SmoothLocalProjection._comp_XTX(
             shock_r, mask_s, B, n_bands, partial_out_exog
@@ -304,7 +296,6 @@ class SmoothLocalProjection(AbstractLocalProjection):
                     n_fitted,
                 )
             elif lam_selection == "cv":
-                # lam, tune_trace = 10.0, Non,e
                 lam, tune_trace = SmoothLocalProjection._tune_lambda_cv(
                     lam_grid,
                     B,
@@ -337,8 +328,7 @@ class SmoothLocalProjection(AbstractLocalProjection):
         # Select shock-major spline blocks for the covariance matrix,
         # while retaining basis-major ordering internally.
         shock_indices = (
-            (shock_offset + jnp.arange(n_shocks))[:, jnp.newaxis]
-            + n * jnp.arange(k)[jnp.newaxis, :]
+            jnp.arange(n_shocks)[:, jnp.newaxis] + n * jnp.arange(k)[jnp.newaxis, :]
         ).reshape(-1)
         selector = jnp.eye(q)[shock_indices]
 
@@ -352,13 +342,17 @@ class SmoothLocalProjection(AbstractLocalProjection):
         else:
             g = jnp.einsum("tk,ts,ksl->tl", us @ B, shock_r, W)
 
-        lrv = comp_lrv(g[:, :, None], jnp.array([H]), max_lags=H)
-        lrv = lrv[:, :, 0]
+        lrv = comp_lrv(g[:, :], H, max_lags=H)
 
-        coef = theta[shock_indices].reshape((n_shocks, k)).T
+        coef = theta_s[:, :n_shocks]
+
+        if partial_out_exog:
+            irf_exog = Ys_params.T - jnp.einsum("ksh,hs->hk", shock_params, B @ coef)
+        else:
+            irf_exog = B @ theta_s[:, n_shocks:]
 
         shocks_partial = shock if partial_out_exog else None
-        return shocks_partial, Ys, mask_s, us, coef, lrv, lam, tune_trace
+        return shocks_partial, Ys, mask_s, us, coef, irf_exog, lrv, lam, tune_trace
 
     @staticmethod
     def _tune_lambda(
@@ -439,8 +433,7 @@ class SmoothLocalProjection(AbstractLocalProjection):
             m_test = jnp.where(index != ind, 0.0, mask_s)
             # Partial out the regressors
             if partial_out_exog:
-                Ys_r, shock_r, _ = partial_out(
-                    "jax",
+                Ys_r, shock_r, _, _, _ = partial_out(
                     Ys,
                     shock,
                     exog,
@@ -526,7 +519,7 @@ class SmoothLocalProjectionResult:
     _Ys: np.ndarray | None
     _mask: np.ndarray | None
     _us: np.ndarray | None
-    _engine: str = "np"
+    irf_exog: np.ndarray | None = None
 
     @property
     def H(self):

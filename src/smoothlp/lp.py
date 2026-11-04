@@ -1,14 +1,13 @@
 from dataclasses import dataclass
 from functools import partial
-from typing import Literal
 
 import jax
 import numpy as np
 from jax import numpy as jnp, Array
+from jax.lax import linalg as lla
 from jaxtyping import Float
-import opt_einsum as oe
 
-from smoothlp.utils import comp_lrv, prepare_data, partial_out, invert
+from smoothlp.utils import comp_lrv, prepare_data
 from smoothlp.models import AbstractLocalProjection, AbstractLocalProjectionResult
 
 
@@ -34,9 +33,7 @@ class LocalProjection(AbstractLocalProjection):
     instead of `lpirfs`.
     """
 
-    def fit(
-        self, vcov="HC3", engine: Literal["jax", "np"] = "jax"
-    ) -> "LocalProjectionResult":
+    def fit(self, vcov="HC3") -> "LocalProjectionResult":
         """Fit the local projection and return a :class:`LocalProjectionResult`
 
         All engines return only shock coefficients and their covariance block.
@@ -44,54 +41,29 @@ class LocalProjection(AbstractLocalProjection):
         Args:
             vcov (str): The variance-covariance estimator.
                 Must be one of `non-robust`, `HC1`, `HC3` (default), or `HAC`.
-            engine (str): The engine to use.
-                Must be one of `jax` (default) and `np`.
         """
-        assert engine in ("np", "jax"), f"Engine '{engine}' not recognised."
         assert vcov in ("non-robust", "HC1", "HC3", "HAC"), (
             f"vcov '{vcov}' not recognised."
         )
 
-        if engine == "np":
-            engine_func = LocalProjection._estimation_np
-        else:
-            engine_func = LocalProjection._estimation_jax
-
         inclusion_mask = None if self.mask is None else (~self.mask).astype(float)
-        coef, vcov_vals = engine_func(
+        exog_irf, coef, vcov_vals = self._estimation(
             self.endog,
             self.shock,
             self.exog,
             self.H,
+            self.n_lags_outcome,
             vcov,
             self.diff,
             inclusion_mask,
             self.mask_type,
-            n_lags_outcome=self.n_lags_outcome,
         )
 
-        return LocalProjectionResult(self, coef, vcov_vals, vcov, engine)
+        return LocalProjectionResult(self, coef, exog_irf, vcov_vals, vcov)
 
     @staticmethod
-    @partial(jax.jit, static_argnames=["H", "vcov_type", "mask_type", "n_lags_outcome"])
-    def _estimation_jax(
-        Y, shock, exog, H, vcov_type, diff, mask, mask_type, n_lags_outcome=0
-    ):
-        return LocalProjection._estimation(
-            "jax", Y, shock, exog, H, n_lags_outcome, vcov_type, diff, mask, mask_type
-        )
-
-    @staticmethod
-    def _estimation_np(
-        Y, shock, exog, H, vcov_type, diff, mask, mask_type, n_lags_outcome=0
-    ):
-        return LocalProjection._estimation(
-            "np", Y, shock, exog, H, n_lags_outcome, vcov_type, diff, mask, mask_type
-        )
-
-    @staticmethod
+    @partial(jax.jit, static_argnames=["H", "n_lags_outcome", "vcov_type", "mask_type"])
     def _estimation(
-        engine: Literal["jax", "np"],
         Y: Float[Array, " T"],
         shock: Float[Array, "T s"],
         exog: Float[Array, "T k"],
@@ -106,80 +78,82 @@ class LocalProjection(AbstractLocalProjection):
         assert exog is None or Y.shape[0] == exog.shape[0], "Shapes do not line up"
         assert n_lags_outcome >= 0, "Outcome lags must be nonnegative."
 
-        if engine == "jax":
-            lib = jnp
-        elif engine == "np":
-            lib = np
-        else:
-            raise ValueError("Can only use jax or np as engine.")
-
         Y, Ys, shock, exog, mask_s = prepare_data(
-            engine, Y, shock, exog, mask, H, n_lags_outcome, mask_type
+            Y, shock, exog, mask, H, n_lags_outcome, mask_type
         )
         s = shock.shape[1]
         k = exog.shape[1] if exog is not None else 0
 
         if diff is not None:
-            Ys = Ys - diff[n_lags_outcome:, lib.newaxis]
-        Th = lib.sum(mask_s, axis=0)
+            Ys = Ys - diff[n_lags_outcome:, None]
 
-        # Partial out the exogenous
-        Ys_r_m, shock_r_m, exog_leverage = partial_out(
-            engine, Ys, shock, exog, mask_s, leverage=vcov_type == "HC3"
-        )
+        if exog is not None:
+            X = jnp.concat([shock, exog], axis=1)
+        else:
+            X = shock
 
-        # Main estimation
-        XpX = oe.contract("tih,tjh -> ijh", shock_r_m, shock_r_m)
-        XpX_inv = invert(engine, XpX, in_axes=2)
-        # XpX_inv = jax.vmap(partial(invert, engine), in_axes=2, out_axes=2)(XpX)
-        beta = oe.contract("ijh, tih, th -> jh", XpX_inv, shock_r_m, Ys_r_m)
-        yhat = oe.contract("tih, ih -> th", shock_r_m, beta)
-        resid = Ys_r_m - yhat
-
-        # Compute the standard errors
-        vcov = None
-        scale = (Th / (Th - k - s)).reshape(1, 1, H + 1)
-        if vcov_type == "non-robust":
-            sig_sqr = lib.sum(lib.square(resid), axis=0) / (Th - k - s)
-            vcov = sig_sqr * XpX_inv
-        elif vcov_type == "HC1":
-            resid_sqr = lib.square(resid)
-            inner = oe.contract(
-                "ikh, tkh, th, tlh, ljh -> ijh",
-                XpX_inv,
-                shock_r_m,
-                resid_sqr,
-                shock_r_m,
-                XpX_inv,
+        def inner(h: int, y: Float[Array, " T"], mask: Float[Array, " T"]):
+            XTX = (X * mask[:, None]).T @ X
+            L = lla.cholesky(XTX, symmetrize_input=False)
+            XTy = X.T @ (mask * y)[:, None]
+            beta = lla.triangular_solve(L, XTy, left_side=True, lower=True)
+            beta = lla.triangular_solve(
+                L, beta, left_side=True, lower=True, transpose_a=True
             )
-            vcov = scale * inner
-        elif vcov_type == "HC3":
-            sl = oe.contract("tih, ijh, tjh -> th", shock_r_m, XpX_inv, shock_r_m)
-            if exog_leverage is not None:
-                ktt = sl + exog_leverage
-            else:
-                ktt = sl
-            u_star = lib.square(resid / (1 - ktt))
-            vcov = oe.contract(
-                "ikh, tkh, th, tlh, jlh -> ijh",
-                XpX_inv,
-                shock_r_m,
-                u_star,
-                shock_r_m,
-                XpX_inv,
+            resid = (y - (X @ beta).flatten()) * mask
+
+            R = np.eye(s, s + k)
+            W = lla.triangular_solve(L, R.T, left_side=True, lower=True)
+            WT = lla.triangular_solve(
+                L, W, left_side=True, lower=True, transpose_a=True
             )
-        elif vcov_type == "HAC":
-            Xu = shock_r_m * resid[:, None, :]
-            lags = lib.arange(H + 1) + 1
-            lrv = comp_lrv(Xu, lags, H + 1)
-            vcov = oe.contract("ikh, klh, ljh -> ijh", XpX_inv, lrv, XpX_inv) * scale
+            G = X @ WT
+
+            vcov = None
+            Th = jnp.sum(mask)
+            scale = Th / (Th - k - s)
+            if vcov_type == "non-robust":
+                sig_sqr = jnp.sum(jnp.square(resid), axis=0) / (Th - k - s)
+                vcov = sig_sqr * (R @ WT).T
+            elif vcov_type == "HC1":
+                sigma_sqr = jnp.square(resid)
+                vcov = scale * (G * (sigma_sqr * mask)[:, None]).T @ G
+            elif vcov_type == "HC3":
+                # Note that leverage h_i = x_i (X^TX)^-1 x_i^T =x_i (LL^T)^-1 x_i^T
+                # Let z_i = L^-1 x_i, I can recover z_i with one triangular solve.
+                # Then getting the dot product along axis 0.
+                Z = lla.triangular_solve(L, X.T, left_side=True, lower=True)
+                h = jnp.sum(jnp.square(Z), axis=0)
+                u_star = jnp.square(resid / (1 - h))
+                vcov = (G * (u_star * mask)[:, None]).T @ G
+            elif vcov_type == "HAC":
+                Xu = G * resid[:, None]
+                vcov = scale * comp_lrv(Xu, h + 1, H + 1)
+
+            return beta.flatten(), vcov
+
+        h = jnp.arange(H + 1)
+        beta, vcov = jax.vmap(inner, in_axes=(0, 1, 1), out_axes=(0, 0))(h, Ys, mask_s)
+        coef = beta[:, :s]
         if n_lags_outcome >= 1:
-            beta = beta[1:, :]
-            if vcov is not None:
-                vcov = vcov[1:, 1:, :]
-        return beta.T, lib.moveaxis(vcov, -1, 0) if vcov is not None else None
+            irf_y = beta[:, s]
+        else:
+            irf_y = None
+        return irf_y, coef, vcov
 
 
 @dataclass
 class LocalProjectionResult(AbstractLocalProjectionResult):
-    pass
+    def __init__(
+        self,
+        model: AbstractLocalProjection,
+        coef: np.ndarray,
+        exog_irf: np.ndarray | None,
+        vcov: np.ndarray | None,
+        vcov_type: str | None,
+    ):
+        self.model = model
+        self.coef = coef
+        self.exog_irf = exog_irf
+        self.vcov = vcov
+        self.vcov_type = vcov_type

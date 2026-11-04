@@ -9,21 +9,8 @@ from statsmodels.stats.sandwich_covariance import cov_hac_simple
 from smoothlp.lp import LocalProjection
 
 
-def assert_lp_shocks_equal(actual, expected, *, rtol=1e-7, atol=1e-10):
-    n_shocks = expected.model.shock.shape[1]
-    n_horizons = expected.model.H + 1
-    assert actual.coef.shape == expected.coef.shape == (n_horizons, n_shocks)
-    assert actual.vcov.shape == expected.vcov.shape == (n_horizons, n_shocks, n_shocks)
-    npt.assert_allclose(actual.coef, expected.coef, rtol=rtol, atol=atol)
-    npt.assert_allclose(actual.vcov, expected.vcov, rtol=rtol, atol=atol)
-
-
-# Compare every supported engine/covariance pair to independent statsmodels OLS.
-_ENGINE_VCOV = [
-    (engine, vcov)
-    for engine in ("np", "jax")
-    for vcov in ("non-robust", "HC1", "HC3", "HAC")
-]
+# Compare every supported covariance estimator to independent statsmodels OLS.
+_VCOV = ["non-robust", "HC1", "HC3", "HAC"]
 
 
 def statsmodels_reference(model, vcov):
@@ -76,11 +63,10 @@ def statsmodels_reference(model, vcov):
     return np.array(coefficients), np.array(covariances)
 
 
-@pytest.mark.parametrize("engine", ["np", "jax"])
 @pytest.mark.parametrize(
     "with_intercept", [False, True], ids=["no_controls", "intercept"]
 )
-def test_one_outcome_lag_against_statsmodels(engine, with_intercept):
+def test_one_outcome_lag_against_statsmodels(with_intercept):
     # Keep this regression check separate from the full configuration grid.
     rng = np.random.default_rng(813)
     shock = rng.standard_normal(64)
@@ -92,7 +78,7 @@ def test_one_outcome_lag_against_statsmodels(engine, with_intercept):
     model = LocalProjection(y, shock, controls, H=2, n_lags_outcome=1)
 
     expected_coef, expected_vcov = statsmodels_reference(model, "HC3")
-    actual = model.fit(vcov="HC3", engine=engine)
+    actual = model.fit(vcov="HC3")
 
     assert actual.coef.shape == expected_coef.shape == (3, 1)
     assert actual.vcov.shape == expected_vcov.shape == (3, 1, 1)
@@ -117,13 +103,12 @@ def reference_data(request):
     return y[start:], shocks[start:], controls, baseline, n_lags
 
 
-@pytest.mark.parametrize("engine,vcov", _ENGINE_VCOV)
+@pytest.mark.parametrize("vcov", _VCOV)
 @pytest.mark.parametrize("shock_shape", ["1d", "one_column", "two_columns"])
 @pytest.mark.parametrize("use_diff", [False, True], ids=["levels", "differences"])
 @pytest.mark.parametrize("mask_type", [None, "x", "y", "both"])
 def test_configurations_against_statsmodels(
     reference_data,
-    engine,
     vcov,
     shock_shape,
     use_diff,
@@ -152,7 +137,7 @@ def test_configurations_against_statsmodels(
         None if x is None else x.copy() for x in (y, shock, controls, mask, model.diff)
     ]
     expected_coef, expected_vcov = statsmodels_reference(model, vcov)
-    actual = model.fit(vcov=vcov, engine=engine)
+    actual = model.fit(vcov=vcov)
     assert actual.coef.shape == expected_coef.shape
     assert actual.vcov.shape == expected_vcov.shape
     npt.assert_allclose(actual.coef, expected_coef, rtol=1e-7, atol=1e-10)
@@ -170,10 +155,10 @@ def test_configurations_against_statsmodels(
             npt.assert_array_equal(value, original)
 
 
-@pytest.mark.parametrize("engine,vcov", _ENGINE_VCOV)
+@pytest.mark.parametrize("vcov", _VCOV)
 @pytest.mark.parametrize("mask_type", ["x", "y", "both"])
 @pytest.mark.parametrize("horizon", [0, 5])
-def test_empty_mask(reference_data, engine, vcov, mask_type, horizon):
+def test_empty_mask(reference_data, vcov, mask_type, horizon):
     y, shocks, controls, _, n_lags = reference_data
     model = LocalProjection(
         y,
@@ -185,7 +170,7 @@ def test_empty_mask(reference_data, engine, vcov, mask_type, horizon):
         mask_type=mask_type,
     )
     expected_coef, expected_vcov = statsmodels_reference(model, vcov)
-    actual = model.fit(vcov=vcov, engine=engine)
+    actual = model.fit(vcov=vcov)
     assert actual.coef.shape == (horizon + 1, 2)
     assert actual.vcov.shape == (horizon + 1, 2, 2)
     npt.assert_allclose(actual.coef, expected_coef, rtol=1e-7, atol=1e-10)
@@ -238,46 +223,28 @@ def test_no_control_non_robust(interest_data_no_controls, interest_results):
     Y, shock, X = interest_data_no_controls
     coef, se = interest_results
 
-    res_np = LocalProjection(Y, shock, X, 12, n_lags_outcome=0).fit(
-        vcov="non-robust", engine="np"
-    )
-    res_jax = LocalProjection(Y, shock, X, 12, n_lags_outcome=0).fit(
-        vcov="non-robust", engine="jax"
-    )
+    res = LocalProjection(Y, shock, X, 12, n_lags_outcome=0).fit(vcov="non-robust")
 
-    npt.assert_allclose(res_np.irf, coef)
-    npt.assert_allclose(res_np.se, se)
-    assert_lp_shocks_equal(res_jax, res_np, rtol=1e-5, atol=0)
+    npt.assert_allclose(res.irf, coef)
+    npt.assert_allclose(res.se, se)
 
 
 def test_no_control_hc1(interest_data_no_controls, interest_results):
     Y, shock, X = interest_data_no_controls
     coef, _ = interest_results
 
-    res_np = LocalProjection(Y, shock, X, 12, n_lags_outcome=0).fit(
-        vcov="HC1", engine="np"
-    )
-    res_jax = LocalProjection(Y, shock, X, 12, n_lags_outcome=0).fit(
-        vcov="HC1", engine="jax"
-    )
+    res = LocalProjection(Y, shock, X, 12, n_lags_outcome=0).fit(vcov="HC1")
 
-    npt.assert_allclose(res_np.irf, coef)
-    assert_lp_shocks_equal(res_jax, res_np, rtol=1e-5, atol=0)
+    npt.assert_allclose(res.irf, coef)
 
 
 def test_no_control_hc3(interest_data_no_controls, interest_results):
     Y, shock, X = interest_data_no_controls
     coef, _ = interest_results
 
-    res_np = LocalProjection(Y, shock, X, 12, n_lags_outcome=0).fit(
-        vcov="HC3", engine="np"
-    )
-    res_jax = LocalProjection(Y, shock, X, 12, n_lags_outcome=0).fit(
-        vcov="HC3", engine="jax"
-    )
+    res = LocalProjection(Y, shock, X, 12, n_lags_outcome=0).fit(vcov="HC3")
 
-    npt.assert_allclose(res_np.irf, coef)
-    assert_lp_shocks_equal(res_jax, res_np, rtol=1e-5, atol=0)
+    npt.assert_allclose(res.irf, coef)
 
 
 def test_no_control_hac(interest_data_no_controls, interest_results_nw):
@@ -287,16 +254,10 @@ def test_no_control_hac(interest_data_no_controls, interest_results_nw):
     T = X.shape[0] - np.arange(13)
     se = se * np.sqrt(T / (T - 2))
 
-    res_np = LocalProjection(Y, shock, X, 12, n_lags_outcome=0).fit(
-        vcov="HAC", engine="np"
-    )
-    res_jax = LocalProjection(Y, shock, X, 12, n_lags_outcome=0).fit(
-        vcov="HAC", engine="jax"
-    )
+    res = LocalProjection(Y, shock, X, 12, n_lags_outcome=0).fit(vcov="HAC")
 
-    npt.assert_allclose(res_np.irf, coef)
-    npt.assert_allclose(res_np.se, se)
-    assert_lp_shocks_equal(res_jax, res_np, rtol=1e-5, atol=0)
+    npt.assert_allclose(res.irf, coef)
+    npt.assert_allclose(res.se, se)
 
 
 def test_no_control_non_robust_l4(interest_data_no_controls, interest_results_lags4):
@@ -304,12 +265,10 @@ def test_no_control_non_robust_l4(interest_data_no_controls, interest_results_la
     model = LocalProjection(Y, shock, X, 12, n_lags_outcome=4)
     coef, se = interest_results_lags4
 
-    res_np = model.fit(vcov="non-robust", engine="np")
-    res_jax = model.fit(vcov="non-robust", engine="jax")
+    res = model.fit(vcov="non-robust")
 
-    npt.assert_allclose(res_np.irf, coef)
-    npt.assert_allclose(res_np.se, se)
-    assert_lp_shocks_equal(res_jax, res_np, atol=1e-5, rtol=1e-5)
+    npt.assert_allclose(res.irf, coef)
+    npt.assert_allclose(res.se, se)
 
 
 def test_no_control_hc1_l4(interest_data_no_controls, interest_results_lags4):
@@ -317,11 +276,9 @@ def test_no_control_hc1_l4(interest_data_no_controls, interest_results_lags4):
     model = LocalProjection(Y, shock, X, 12, n_lags_outcome=4)
     coef, _ = interest_results_lags4
 
-    res_np = model.fit(vcov="HC1", engine="np")
-    res_jax = model.fit(vcov="HC1", engine="jax")
+    res = model.fit(vcov="HC1")
 
-    npt.assert_allclose(res_np.irf, coef)
-    assert_lp_shocks_equal(res_jax, res_np, atol=1e-5, rtol=1e-5)
+    npt.assert_allclose(res.irf, coef)
 
 
 def test_no_control_hc3_l4(interest_data_no_controls, interest_results_lags4):
@@ -329,11 +286,9 @@ def test_no_control_hc3_l4(interest_data_no_controls, interest_results_lags4):
     model = LocalProjection(Y, shock, X, 12, n_lags_outcome=4)
     coef, _ = interest_results_lags4
 
-    res_np = model.fit(vcov="HC3", engine="np")
-    res_jax = model.fit(vcov="HC3", engine="jax")
+    res = model.fit(vcov="HC3")
 
-    npt.assert_allclose(res_np.irf, coef)
-    assert_lp_shocks_equal(res_jax, res_np, atol=1e-5, rtol=1e-5)
+    npt.assert_allclose(res.irf, coef)
 
 
 def test_no_control_hac_l4(interest_data_no_controls, interest_results_nw_lags4):
@@ -344,9 +299,7 @@ def test_no_control_hac_l4(interest_data_no_controls, interest_results_nw_lags4)
     T = X.shape[0] - 4 - np.arange(13)
     se = se * np.sqrt(T / (T - 6))
 
-    res_np = model.fit(vcov="HAC", engine="np")
-    res_jax = model.fit(vcov="HAC", engine="jax")
+    res = model.fit(vcov="HAC")
 
-    npt.assert_allclose(res_np.irf, coef)
-    npt.assert_allclose(res_np.se, se)
-    assert_lp_shocks_equal(res_jax, res_np, atol=1e-5, rtol=1e-5)
+    npt.assert_allclose(res.irf, coef)
+    npt.assert_allclose(res.se, se)

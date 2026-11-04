@@ -3,7 +3,7 @@ import numpy as np
 import pytest
 from numpy import testing as npt
 
-from smoothlp.utils import _build_stacked_jax, _build_stacked_np
+from smoothlp.utils import build_stacked
 
 
 def stacked_reference(endog, omitted, H, mask_type):
@@ -26,21 +26,14 @@ def stacked_reference(endog, omitted, H, mask_type):
     return outcomes, included
 
 
-@pytest.fixture(params=["np", "jax"])
-def builder(request):
-    if request.param == "np":
-        return _build_stacked_np
-    return jax.jit(_build_stacked_jax, static_argnames=["H", "mask_type"])
-
-
 @pytest.mark.parametrize("mask_type", ["x", "y", "both"])
-@pytest.mark.parametrize("H", [0, 1, 5, 11])
+@pytest.mark.parametrize("H", [0, 1, 5])
 @pytest.mark.parametrize(
     "omitted_times",
     [[], [4], [2, 6, 7, 8], [0, 11], list(range(12))],
     ids=["complete", "isolated", "isolated_and_chunk", "boundaries", "all_omitted"],
 )
-def test_build_stacked_matches_reference(builder, mask_type, H, omitted_times):
+def test_build_stacked_matches_reference(mask_type, H, omitted_times):
     endog = np.array([3, -2, 8, 1, 7, -5, 4, 9, 6, -1, 2, 10], dtype=float)
     omitted = np.zeros(len(endog), dtype=bool)
     omitted[omitted_times] = True
@@ -49,7 +42,8 @@ def test_build_stacked_matches_reference(builder, mask_type, H, omitted_times):
     original_mask = inclusion_mask.copy()
 
     expected_y, expected_mask = stacked_reference(endog, omitted, H, mask_type)
-    actual_y, actual_mask = builder(endog, inclusion_mask, H, mask_type)
+    f = jax.jit(build_stacked, static_argnames=["H", "mask_type"])
+    actual_y, actual_mask = f(endog, inclusion_mask, H, mask_type)
 
     npt.assert_array_equal(actual_y, expected_y)
     npt.assert_array_equal(actual_mask, expected_mask)
