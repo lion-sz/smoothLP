@@ -300,7 +300,7 @@ def test_joint_matches_promoted_shocks(
             actual, expected, rtol=1e-6, atol=1e-8, equal_nan=False, err_msg=name
         )
     if lam in ("gcv", "cv"):
-        expected_shape = (GRID_SIZE, 4) if lam == "gcv" else (GRID_SIZE,)
+        expected_shape = (GRID_SIZE, 4) if lam == "gcv" else (GRID_SIZE, 2)
         assert joint.tune_trace.shape == promoted.tune_trace.shape == expected_shape
         assert np.isfinite(joint.tune_trace).all()
         assert np.isfinite(promoted.tune_trace).all()
@@ -358,9 +358,14 @@ def _full_design_cv_reference(y, shocks, controls, B, n_diff, mask):
         fold_mse.append(errors)
     assert np.all(held_out_count == 1)
     # Match the estimator's convention: equal weight per fold, not per row.
-    trace = np.mean(fold_mse, axis=0)
+    mse = np.mean(fold_mse, axis=0)
+    # Full-sample edf, excluding the unpenalized nuisance controls.
+    XX = X.T @ X
+    n_controls = X.shape[1] - n_spline_coef
+    edf = [np.trace(np.linalg.solve(XX + lam * P, XX)) - n_controls for lam in grid]
+    trace = np.column_stack((mse, edf))
     # Convert the effective grid penalty to R units (production reports lam).
-    return SimpleNamespace(lam=grid[np.argmin(trace)] / len(Y), tune_trace=trace)
+    return SimpleNamespace(lam=grid[np.argmin(mse)] / len(Y), tune_trace=trace)
 
 
 @pytest.mark.parametrize("H", [4])
@@ -400,7 +405,7 @@ def test_cv_matches_full_design(
         model.n_diff,
         mask,
     )
-    assert result.tune_trace.shape == (GRID_SIZE,)
+    assert result.tune_trace.shape == (GRID_SIZE, 2)
     assert np.isfinite(result.tune_trace).all()
     assert_allclose(result.tune_trace, full.tune_trace, rtol=1e-6, atol=1e-6)
     assert_allclose(result.lam, full.lam, rtol=1e-12)

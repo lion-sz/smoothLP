@@ -296,7 +296,7 @@ class SmoothLocalProjection(AbstractLocalProjection):
                     n_fitted,
                 )
             elif lam_selection == "cv":
-                lam, tune_trace = SmoothLocalProjection._tune_lambda_cv(
+                lam, cv_mse = SmoothLocalProjection._tune_lambda_cv(
                     lam_grid,
                     B,
                     Ps,
@@ -308,6 +308,11 @@ class SmoothLocalProjection(AbstractLocalProjection):
                     n_bands,
                     partial_out_exog,
                 )
+                # Full-sample edf of the penalized paths only; partialled-out
+                # controls are deliberately excluded (unlike GCV's n_fitted).
+                dfit = SmoothLocalProjection._comp_dfit(lam_grid, XTX_stacked, Ps, N)
+                # Columns: [cv mse, edf].
+                tune_trace = jnp.stack([cv_mse, dfit], axis=1)
         else:
             tune_trace = None
         lam_scaled = lam * N
@@ -387,10 +392,13 @@ class SmoothLocalProjection(AbstractLocalProjection):
             d = 1 / (1 + (N * lam - reference_lam) * s)
             bd = b * d
             rss = ypy - 2 * jnp.dot(b, bd) + jnp.dot(bd * ApA, bd)
-            dfit = jnp.sum(ApA * d) + n_fitted
+            dfit_penalized = jnp.sum(ApA * d)
+            # The criteria count the partialled-out controls ...
+            dfit = dfit_penalized + n_fitted
             gcv = rss / (1 - dfit / N) ** 2
             aic = jnp.log(rss) + 2 * dfit / N
-            return jnp.array([rss, gcv, aic, dfit])
+            # ... but the returned edf excludes them, matching the CV trace.
+            return jnp.array([rss, gcv, aic, dfit_penalized])
 
         values = jax.vmap(eval_f)(lam_grid)
         argmin_gcv = jnp.argmin(values[:, 1])
@@ -497,6 +505,27 @@ class SmoothLocalProjection(AbstractLocalProjection):
         lam_min = lam_grid[jnp.argmin(mse)]
 
         return lam_min, mse
+
+    @staticmethod
+    def _comp_dfit(lam_grid, XTX_stacked, Ps, N):
+        """Effective dof tr((XᵀX + NλP)⁻¹ XᵀX) of the penalized fit, per λ.
+
+        With R = chol(XᵀX + rP) and RPR = R⁻ᵀ P R⁻¹ = U diag(s) Uᵀ, the trace
+        is Σ (1 − r s_i) / (1 + (Nλ − r) s_i). Same as GCV, without n_fitted.
+        """
+        k, _, n, _ = Ps.shape
+        q = k * n
+        ref_lambda = 1.0
+
+        L = blocked_cholesky(XTX_stacked + ref_lambda * Ps)
+        res = jnp.eye(q).reshape((k, n, q))
+        Linv = block_solve(L, res).reshape((q, q))
+        RTR = Linv @ fill(Ps) @ Linv.T
+
+        s = jnp.maximum(jnp.linalg.eigvalsh(RTR), 0.0)
+        ApA = jnp.ones_like(s) - ref_lambda * s
+        d = 1.0 / (1.0 + (N * lam_grid[:, None] - ref_lambda) * s[None, :])
+        return jnp.sum(ApA[None, :] * d, axis=1)
 
 
 @dataclass
